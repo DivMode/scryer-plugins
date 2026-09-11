@@ -4243,6 +4243,18 @@ fn run_plugin_validate(ctx: &TaskContext, args: PluginValidateArgs) -> Result<()
         let current_descriptor = load_descriptor_from_wasm(&wasm_path)?;
         validate_descriptor_contract(&current_descriptor)?;
         let current_descriptor_json = serde_json::to_string(&current_descriptor)?;
+        // Local-only escape hatch (not upstreamed): emit the baseline artifact
+        // with the descriptor custom section embedded, ready for a manual
+        // installUploadedPlugin, when SCRYER_XTASK_EMIT_EMBEDDED names a path.
+        if let Ok(target) = std::env::var("SCRYER_XTASK_EMIT_EMBEDDED")
+            && built_variants.is_empty()
+        {
+            let target = PathBuf::from(target);
+            fs::copy(&wasm_path, &target)
+                .with_context(|| format!("failed to copy artifact to {}", target.display()))?;
+            embed_plugin_descriptor(&target, &current_descriptor)?;
+            step(format!("Emitted embedded artifact {}", target.display()));
+        }
         if let Some(expected_json) = &descriptor_json {
             if expected_json != &current_descriptor_json {
                 bail!(
