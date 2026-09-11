@@ -5,6 +5,16 @@ const PROVIDER_ID: &str = "nyaa";
 const DEFAULT_ADDITIONAL_PARAMS: &str = "&cats=1_0&filter=1";
 const DEFAULT_USER_AGENT: &str = "Scryer Nyaa Indexer/0.1";
 
+/// Upper bound on how many titles (the query plus aliases) are searched.
+///
+/// Every title yields up to three terms, and every term is a separate
+/// rate-limited HTTP request to a single public site. A series carrying a
+/// large alias list — 29 is not unusual for donghua, which accumulate
+/// romanised, Han, Cyrillic and Thai names — would otherwise fan out to
+/// dozens of requests per search and exhaust the host's search timeout
+/// before any of them returned.
+const MAX_SEARCH_TITLES: usize = 4;
+
 fn build_descriptor() -> PluginDescriptor {
     build_indexer_descriptor(DescriptorSpec {
         id: "nyaa",
@@ -118,7 +128,7 @@ fn nyaa_urls(
     let base = format!(
         "{}/?page=rss{}",
         base_url.trim().trim_end_matches('/'),
-        additional_params
+        normalize_additional_params(additional_params)
     );
     let terms = nyaa_terms(req, anime_standard_format_search);
     if terms.is_empty() {
@@ -166,6 +176,26 @@ fn nyaa_terms(req: &SearchRequest, anime_standard_format_search: bool) -> Vec<St
     dedupe(terms)
 }
 
+/// Join `additional_params` onto `?page=rss` with exactly one `&`.
+///
+/// The separator is supplied here rather than assumed to be part of the
+/// configured value. Concatenating the raw value produced `?page=rsscats=1_0`
+/// whenever the leading `&` was absent, which Nyaa answers with the HTML
+/// page instead of the RSS feed — the parser then finds no items and the
+/// search reports every strategy as failed. Leading `&` or `?` are accepted
+/// and normalised so an existing configuration keeps working.
+fn normalize_additional_params(additional_params: &str) -> String {
+    let trimmed = additional_params
+        .trim()
+        .trim_start_matches(['&', '?'])
+        .trim_end_matches('&');
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("&{trimmed}")
+    }
+}
+
 fn search_titles(req: &SearchRequest) -> Vec<String> {
     let mut titles = Vec::new();
     if !req.query.trim().is_empty() {
@@ -176,7 +206,11 @@ fn search_titles(req: &SearchRequest) -> Vec<String> {
             titles.push(alias.name.trim().to_string());
         }
     }
-    dedupe(titles)
+    // The query is pushed first, so truncating keeps it and drops only the
+    // least-specific aliases. See MAX_SEARCH_TITLES.
+    let mut titles = dedupe(titles);
+    titles.truncate(MAX_SEARCH_TITLES);
+    titles
 }
 
 fn prepare_query(query: &str) -> String {
@@ -268,6 +302,62 @@ mod tests {
                 "https://nyaa.si/?page=rss&cats=1_0&filter=1&term=Naruto+Shippuuden+09",
                 "https://nyaa.si/?page=rss&cats=1_0&filter=1&term=Naruto+Shippuuden+s01e09",
             ]
+        );
+    }
+
+    #[test]
+    fn additional_params_are_joined_with_exactly_one_separator() {
+        // Nyaa answers "?page=rsscats=1_0" with the HTML page rather than the
+        // RSS feed, so a dropped "&" silently yields zero parsed items.
+        assert_eq!(normalize_additional_params("cats=1_0"), "&cats=1_0");
+        assert_eq!(normalize_additional_params("&cats=1_0"), "&cats=1_0");
+        assert_eq!(normalize_additional_params("&&cats=1_0"), "&cats=1_0");
+        assert_eq!(normalize_additional_params("?cats=1_0"), "&cats=1_0");
+        assert_eq!(normalize_additional_params("  &cats=1_0  "), "&cats=1_0");
+        assert_eq!(normalize_additional_params(""), "");
+        assert_eq!(normalize_additional_params("&"), "");
+    }
+
+    #[test]
+    fn url_stays_well_formed_when_params_omit_the_leading_separator() {
+        let req = SearchRequest {
+            query: "Renegade Immortal".to_string(),
+            absolute_episode: Some(135),
+            ..SearchRequest::default()
+        };
+
+        let urls = nyaa_urls("https://nyaa.si", "cats=1_0&filter=1", &req, false);
+
+        assert_eq!(
+            urls,
+            vec!["https://nyaa.si/?page=rss&cats=1_0&filter=1&term=Renegade+Immortal+135"]
+        );
+    }
+
+    #[test]
+    fn search_titles_are_capped_so_a_long_alias_list_cannot_flood_nyaa() {
+        // Donghua routinely carry dozens of aliases across several scripts.
+        // Each surviving title becomes its own rate-limited request, so the
+        // list is bounded and the caller's own query is kept.
+        let mut req = SearchRequest {
+            query: "Renegade Immortal".to_string(),
+            absolute_episode: Some(135),
+            ..SearchRequest::default()
+        };
+        req.tagged_aliases = (0..40)
+            .map(|i| sdk::TaggedAlias {
+                name: format!("alias {i}"),
+                language: String::new(),
+            })
+            .collect();
+
+        let titles = search_titles(&req);
+
+        assert_eq!(titles.len(), MAX_SEARCH_TITLES);
+        assert_eq!(titles[0], "Renegade Immortal");
+        assert_eq!(
+            nyaa_urls("https://nyaa.si", DEFAULT_ADDITIONAL_PARAMS, &req, false).len(),
+            MAX_SEARCH_TITLES
         );
     }
 
